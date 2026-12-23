@@ -43,10 +43,10 @@ static void Log(const char *fmt, ...)
 static ULONG Rd(ULONG off) { return READ_REGISTER_ULONG((PULONG)(g_base + off)); }
 static void Wr(ULONG off, ULONG v) { WRITE_REGISTER_ULONG((PULONG)(g_base + off), v); }
 
-static void Sleep(ULONG seconds)
+static void Sleep(ULONG ms)
 {
     LARGE_INTEGER t;
-    t.QuadPart = -10000000LL * seconds;
+    t.QuadPart = -10000LL * ms;
     KeDelayExecutionThread(KernelMode, FALSE, &t);
 }
 
@@ -56,7 +56,7 @@ static void Worker(PVOID ctx)
     PHYSICAL_ADDRESS pa;
     UNREFERENCED_PARAMETER(ctx);
 
-    Sleep(40);                      /* let usbehci start first */
+    Sleep(40000);                   /* let usbehci start first */
     pa.QuadPart = USB_PHYS;
     g_base = MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
     if (!g_base) { Log("map failed\r\n"); PsTerminateSystemThread(STATUS_UNSUCCESSFUL); return; }
@@ -71,12 +71,14 @@ static void Worker(PVOID ctx)
         mode = Rd(USBMODE);
         port = Rd(PORTSC);
         if (mode != lastMode || port != lastPort) {
-            Log("mode=%08X portsc=%08X cmd=%08X sts=%08X\r\n", mode, port, Rd(USBCMD), Rd(USBSTS));
+            /* speed: 0=full 1=low 2=high 3=none */
+            Log("mode=%08X portsc=%08X speed=%u cmd=%08X sts=%08X\r\n",
+                mode, port, (port >> 26) & 3, Rd(USBCMD), Rd(USBSTS));
             lastMode = mode;
             lastPort = port;
         }
         if ((mode & 3) == 0) {      /* idle after a controller reset */
-            Wr(USBMODE, mode | 3);  /* 3 = host */
+            Wr(USBMODE, mode | 0x13); /* 3 = host, 0x10 = stream disable */
             Log("set host: mode now %08X\r\n", Rd(USBMODE));
         }
         port = Rd(PORTSC);
@@ -84,7 +86,7 @@ static void Worker(PVOID ctx)
             Wr(PORTSC, (port & ~PORT_W1C) | PORT_POWER);
             Log("port power: portsc now %08X\r\n", Rd(PORTSC));
         }
-        Sleep(2);
+        Sleep(10);                  /* restore host mode quickly */
     }
 }
 
@@ -94,7 +96,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
     NTSTATUS s;
     UNREFERENCED_PARAMETER(drv);
     UNREFERENCED_PARAMETER(reg);
-    Log("rivaotg start\r\n");
+    Log("rivaotg v2 start\r\n");
     s = PsCreateSystemThread(&t, THREAD_ALL_ACCESS, NULL, NULL, NULL, Worker, NULL);
     if (NT_SUCCESS(s)) ZwClose(t);
     return s;

@@ -1,9 +1,15 @@
-/* rivaotg v11: diagnostic for ONE mouse/keyboard on the MSM8917 port (usbehci disabled).
- * Tries 5 controller setups. Input reaches Windows only while rivainput.ps1 runs.
- * Log: C:\Windows\OtgDiag11.txt   Breadcrumb: Services\rivaotg value Stage */
+/* rivaotg v13: one USB mouse/keyboard (or a 2-interface combo) on the MSM8917 OTG port.
+ * usbehci stays disabled. Input reaches Windows through rivainput.exe.
+ * Log: C:\Windows\rivaotg.log   Breadcrumb: Services\rivaotg value Stage */
+#ifdef __clang__
+#include "kmin.h"             /* zig/clang build: no ARM64 DDK headers there */
+#else
 #include <ntddk.h>
 #include <ntstrsafe.h>
+#endif
+static void Log(const char *fmt, ...);
 #include "input.h"
+#include "hid.h"
 
 #define USB_PHYS   0x078DB000ULL   /* MSM8917 USB OTG controller */
 #define CAPLENGTH  0x100
@@ -33,13 +39,13 @@ static void Log(const char *fmt, ...)
     char buf[240];
     size_t len = 0;
     va_list ap;
-    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\SystemRoot\\OtgDiag11.txt");
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\SystemRoot\\rivaotg.log");
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK io;
     HANDLE f;
     NTSTATUS st;
 
-    if (g_lines >= 500) return;
+    if (g_lines >= 200) return;
     g_lines++;
     va_start(ap, fmt);
     RtlStringCbVPrintfA(buf, sizeof(buf), fmt, ap);
@@ -47,7 +53,7 @@ static void Log(const char *fmt, ...)
     RtlStringCbLengthA(buf, sizeof(buf), &len);
     InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     st = ZwCreateFile(&f, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &io, NULL,
-            FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN_IF,
+            FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, g_lines == 1 ? FILE_SUPERSEDE : FILE_OPEN_IF,
             FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
     if (!NT_SUCCESS(st)) { Mark(L"LogError", (ULONG)st); return; }
     ZwWriteFile(f, NULL, NULL, NULL, &io, buf, (ULONG)len, NULL, NULL);
@@ -81,18 +87,6 @@ static PUCHAR g_mem;               /* one uncached page for DMA */
 static ULONG  g_pa;
 static ULONG  g_speed, g_addr, g_mps0 = 8;
 
-typedef struct { const char *name; UCHAR lowmem, linuxgen, preload; ULONG mode; } CFG;
-static const CFG g_cfgs[] = {       /* one change at a time */
-    { "A v8-base+IOC",    0, 0, 0, 0x13 },
-    { "B low-mem",        1, 0, 0, 0x13 },
-    { "C +linux-genconf", 1, 1, 0, 0x13 },
-    { "D +stream-on",     1, 1, 0, 0x03 },
-    { "E +preload",       1, 1, 1, 0x03 },
-};
-static const CFG *g_cfg = &g_cfgs[0];
-static PUCHAR g_memHi, g_memLo;
-static ULONG  g_paHi, g_paLo;
-
 #define HEAD  ((QH *)(g_mem + 0x000))
 #define XQH   ((QH *)(g_mem + 0x080))
 #define TD(i) ((QTD *)(g_mem + 0x100 + (i) * 0x40))
@@ -110,14 +104,15 @@ static void MakeTd(int i, int next, ULONG pid, ULONG toggle, ULONG len, ULONG of
     t->buf[0] = PA(off);
 }
 
-static BOOLEAN g_verbose;
+#define XFER_OK   0
+#define XFER_NAK  1                /* nothing to send */
+#define XFER_ERR  2                /* endpoint halted or transfer error */
 
-/* run qTDs 0..last on one endpoint; TRUE when all finished without error */
-static BOOLEAN Run(ULONG ep, ULONG mps, int last, ULONG ms, BOOLEAN control)
+/* run qTDs 0..last on one endpoint */
+static int Run(ULONG ep, ULONG mps, int last, ULONG ms, BOOLEAN control)
 {
-    ULONG i, sts = 0;
+    ULONG i, end;
     int k;
-    BOOLEAN ok = TRUE;
 
     RtlZeroMemory((PVOID)XQH, sizeof(QH));
     XQH->link = PA(0) | 2;
@@ -126,105 +121,77 @@ static BOOLEAN Run(ULONG ep, ULONG mps, int last, ULONG ms, BOOLEAN control)
     XQH->cap = (1u << 30) | (g_speed == 2 ? 0 : (1u << 23));  /* built-in TT: hub 0, port 1 */
     XQH->next = PA(0x100);
     XQH->alt = 1;
-    if (g_cfg->preload) {                          /* skip the qTD fetch */
-        XQH->cur = PA(0x100);
-        XQH->next = TD(0)->next;
-        XQH->buf[0] = TD(0)->buf[0];
-        XQH->token = TD(0)->token;
-    }
     Wr(USBSTS, Rd(USBSTS) & 0x3F);                 /* clear old status bits */
     Wr(ASYNCADDR, PA(0));
     KeMemoryBarrier();
     Wr(USBCMD, Rd(USBCMD) | 0x20);                 /* async schedule on */
+    Wait(USBSTS, 0x8000, 0x8000);
     for (i = 0; i < ms; i++) {
-        sts |= Rd(USBSTS);
         if ((TD(last)->token & 0x80) == 0) break;
+        if (!(Rd(PORTSC) & 1)) break;              /* unplugged */
         if (XQH->token & 0x40) break;              /* halted */
         Sleep(1);
     }
-    for (k = 0; k <= last; k++)
-        if (TD(k)->token & 0xC0) ok = FALSE;
-    if (g_verbose) {
-        Log("XFER ok=%u sts_seen=%08X (bit0=done bit1=err bit4=hosterr) cmd=%08X\r\n", ok, sts, Rd(USBCMD));
-        Log("XFER qh chr=%08X cap=%08X cur=%08X next=%08X tok=%08X\r\n",
-            XQH->chr, XQH->cap, XQH->cur, XQH->next, XQH->token);
-        Log("XFER td0=%08X td1=%08X td2=%08X async=%08X pa=%08X portsc=%08X\r\n",
-            TD(0)->token, TD(1)->token, TD(2)->token, Rd(ASYNCADDR), g_pa, Rd(PORTSC));
-    }
     Wr(USBCMD, Rd(USBCMD) & ~0x20u);
     Wait(USBSTS, 0x8000, 0);
-    return ok;
+    KeMemoryBarrier();
+
+    /* judge AFTER the schedule stopped, so data that arrived late is not lost */
+    if (XQH->token & 0x40) return XFER_ERR;
+    end = 0;
+    for (k = 0; k <= last; k++) end |= TD(k)->token;
+    if (end & 0x40) return XFER_ERR;
+    return (TD(last)->token & 0x80) ? XFER_NAK : XFER_OK;
 }
 
-static BOOLEAN Control(UCHAR type, UCHAR req, USHORT val, USHORT len)
+/* control transfer on endpoint 0; data lands in DATA, *got = bytes moved */
+static BOOLEAN Control(UCHAR type, UCHAR req, USHORT val, USHORT idx, USHORT len, ULONG *got)
 {
     BOOLEAN in = (type & 0x80) != 0;
+    ULONG left;
+
     SETUP[0] = type; SETUP[1] = req;
     SETUP[2] = (UCHAR)val; SETUP[3] = (UCHAR)(val >> 8);
-    SETUP[4] = 0; SETUP[5] = 0;
+    SETUP[4] = (UCHAR)idx; SETUP[5] = (UCHAR)(idx >> 8);
     SETUP[6] = (UCHAR)len; SETUP[7] = (UCHAR)(len >> 8);
-    RtlZeroMemory(DATA, 64);
-    if (len) {
-        MakeTd(0, 1, 2, 0, 8, 0x300);
-        MakeTd(1, 2, in ? 1 : 0, 1, len, 0x400);
-        MakeTd(2, -1, in ? 0 : 1, 1, 0, 0x400);
-        return Run(0, g_mps0, 2, 500, TRUE);
-    }
+    if (got) *got = 0;
     MakeTd(0, 1, 2, 0, 8, 0x300);
-    MakeTd(1, -1, 1, 1, 0, 0x400);
-    return Run(0, g_mps0, 1, 500, TRUE);
+    if (!len) {
+        MakeTd(1, -1, 1, 1, 0, 0x400);
+        return Run(0, g_mps0, 1, 1000, TRUE) == XFER_OK;
+    }
+    RtlZeroMemory(DATA, len);
+    MakeTd(1, 2, in ? 1 : 0, 1, len, 0x400);
+    MakeTd(2, -1, in ? 0 : 1, 1, 0, 0x400);
+    if (in) TD(1)->alt = PA(0x100 + 2 * 0x40);     /* short answer: go to status */
+    if (Run(0, g_mps0, 2, 1000, TRUE) != XFER_OK) return FALSE;
+    left = (TD(1)->token >> 16) & 0x7FFF;
+    if (got) *got = len - left;
+    return TRUE;
 }
 
+/* config C, the one that works on this board */
 static BOOLEAN Reset(void)
 {
     Wr(USBCMD, Rd(USBCMD) & ~1u);
     Wait(USBSTS, 0x1000, 0x1000);
     Wr(USBCMD, 2);                                 /* controller reset */
     if (!Wait(USBCMD, 2, 0)) return FALSE;
-    Wr(USBMODE, g_cfg->mode);                      /* host */
+    Wr(USBMODE, 0x13);                             /* host */
     Wr(PORTSC, 0x80000000u | PORT_POWER);          /* ULPI PHY, as Linux msm_otg */
     Sleep(100);
     Wr(0x090, 0);                                  /* AHB settings as Linux msm_otg */
     Wr(0x098, 8);
-    if (g_cfg->linuxgen) {                         /* Linux ci_hdrc_msm after reset */
-        Wr(GENCONFIG, Rd(GENCONFIG) & ~(1u << 4));
-        Wr(GENCONFIG2, Rd(GENCONFIG2) & ~(1u << 19));
-    }
+    Wr(GENCONFIG, Rd(GENCONFIG) & ~(1u << 4));     /* Linux ci_hdrc_msm after reset */
+    Wr(GENCONFIG2, Rd(GENCONFIG2) & ~(1u << 19));
     Wr(USBINTR, 0);                                /* no interrupts: we poll */
     HEAD->link = PA(0x080) | 2;                    /* head -> work queue -> head */
     HEAD->chr = 1u << 15;
     HEAD->next = 1; HEAD->alt = 1; HEAD->token = 0x40;
-    Wr(0x158, PA(0));                              /* async list */
+    Wr(ASYNCADDR, PA(0));
     Wr(USBCMD, 0x00080001);                        /* run */
     Wr(PORTSC, (Rd(PORTSC) & ~PORT_W1C) | PORT_POWER);
     return Wait(USBSTS, 0x1000, 0);                /* must be running before port reset */
-}
-
-static void DumpRegs(const char *tag)
-{
-    static const USHORT r[] = {
-        0x000, 0x004, 0x008, 0x090, 0x098, 0x09C, 0x0A0, 0x100, 0x104, 0x108,
-        0x140, 0x144, 0x148, 0x154, 0x158, 0x15C, 0x160, 0x164, 0x170, 0x184,
-        0x1A4, 0x1A8, 0x240, 0x278 };
-    ULONG i;
-    for (i = 0; i < 24; i += 4)
-        Log("REG %s %03X=%08X %03X=%08X %03X=%08X %03X=%08X\r\n", tag,
-            r[i], Rd(r[i]), r[i + 1], Rd(r[i + 1]), r[i + 2], Rd(r[i + 2]), r[i + 3], Rd(r[i + 3]));
-}
-
-static void DumpUlpi(void)
-{
-    static const UCHAR r[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x07, 0x0A, 0x13, 0x15 };
-    ULONG i, v;
-    BOOLEAN ok;
-    for (i = 0; i < sizeof(r); i++) {
-        Wr(ULPIVIEW, 1u << 31);                    /* wake */
-        Wait(ULPIVIEW, 1u << 31, 0);
-        Wr(ULPIVIEW, (1u << 30) | ((ULONG)r[i] << 16));
-        ok = Wait(ULPIVIEW, 1u << 30, 0);
-        v = Rd(ULPIVIEW);
-        Log("ULPI %02X=%02X ok=%u\r\n", r[i], (v >> 8) & 0xFF, ok);
-    }
 }
 
 static void PortReset(void)
@@ -238,144 +205,241 @@ static void PortReset(void)
     Wr(PORTSC, Rd(PORTSC) & ~(PORT_W1C | 0x100u));
     Wait(PORTSC, 0x100, 0);
     Sleep(50);
-    v = Rd(PORTSC);
-    g_speed = (v >> 26) & 3;                       /* 0=full 1=low 2=high */
+    g_speed = (Rd(PORTSC) >> 26) & 3;              /* 0=full 1=low 2=high */
     g_addr = 0; g_mps0 = 8;
-    Log("port reset: portsc=%08X speed=%u\r\n", v, g_speed);
-
 }
 
-static void Session(void)
-{
-    ULONG ep = 0, mps = 8, toggle = 0, i, total, reports = 0;
-    UCHAR proto = 0, kind = 0;
+#define MAXIN 2
+typedef struct {
+    UCHAR    iface, kind, ep, errors;     /* kind: 1 keyboard, 2 mouse */
+    USHORT   mps, rdlen;
+    ULONG    toggle, seen;
+    MOUSEMAP map;
+} INPUTDEV;
 
+static void HexLog(const UCHAR *p, ULONG n)
+{
+    ULONG i, k;
+    UCHAR b[16];
+    for (i = 0; i < n && i < 192; i += 16) {
+        for (k = 0; k < 16; k++) b[k] = i + k < n ? p[i + k] : 0;
+        Log("  %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    }
+}
+
+/* address the device and set up its HID interfaces; returns how many */
+static ULONG Enumerate(INPUTDEV *dev)
+{
+    ULONG i, got, total, count = 0, n = 0;
+    INPUTDEV found[4];
+    INPUTDEV *cur = NULL;
+
+    if (!Control(0x80, 6, 0x0100, 0, 8, &got) || got < 8 || DATA[1] != 1) return 0;
     g_mps0 = DATA[7];
-    Log("device ok: mps0=%u class=%u\r\n", g_mps0, DATA[4]);
-    g_verbose = FALSE;
-    if (!Control(0x00, 5, 1, 0)) { Log("set address failed\r\n"); return; }
+    if (!Control(0x00, 5, 1, 0, 0, NULL)) return 0;
     Sleep(20);
     g_addr = 1;
-    if (!Control(0x80, 6, 0x0200, 64))             /* short answer is normal */
-        if (DATA[1] != 2) { Log("config failed\r\n"); return; }
-    total = DATA[2] > 64 ? 64 : DATA[2];
-    for (i = 0; i + 6 < total && DATA[i]; i += DATA[i]) {
-        if (DATA[i + 1] == 4) proto = DATA[i + 7];
-        if (DATA[i + 1] == 5 && (DATA[i + 2] & 0x80) && (DATA[i + 3] & 3) == 3) {
-            ep = DATA[i + 2] & 15;
-            mps = DATA[i + 4];
-            kind = proto;
-            break;
-        }
-    }
-    if (!ep || mps > 64) { Log("no input endpoint\r\n"); return; }
-    if (!Control(0x00, 9, 1, 0)) { Log("set config failed\r\n"); return; }
-    Control(0x21, 0x0B, 0, 0);                     /* boot protocol */
-    Log("protocol=%u (1=keyboard 2=mouse)\r\n", kind);
-    Log("READY ep=%u mps=%u. move the mouse / press keys\r\n", ep, mps);
+    if (!Control(0x80, 6, 0x0200, 0, 255, &total) || total < 9 || DATA[1] != 2) return 0;
 
-    while (Rd(PORTSC) & 1) {
-        RtlZeroMemory(DATA, 8);
-        MakeTd(0, -1, 1, toggle, mps, 0x400);
-        if (Run(ep, mps, 0, 20, FALSE)) {
-            toggle ^= 1;
-            if (kind == 1 || kind == 2) InputPush(kind, DATA);
-            if (reports < 60) {
-                reports++;
-                Log("data %02X %02X %02X %02X %02X %02X %02X %02X\r\n", DATA[0], DATA[1],
-                    DATA[2], DATA[3], DATA[4], DATA[5], DATA[6], DATA[7]);
+    RtlZeroMemory(found, sizeof(found));
+    for (i = 0; i + 2 <= total && DATA[i] >= 2 && i + DATA[i] <= total; i += DATA[i]) {
+        UCHAR len = DATA[i], type = DATA[i + 1];
+        if (type == 4 && len >= 9) {                              /* interface */
+            cur = NULL;
+            if (DATA[i + 5] == 3 && DATA[i + 3] == 0 && n < 4) {  /* HID, alt 0 */
+                cur = &found[n++];
+                cur->iface = DATA[i + 2];
+                cur->kind = DATA[i + 7];
             }
-        } else if (XQH->token & 0x40) {
-            Log("endpoint halted token=%08X\r\n", XQH->token);
-            break;
+        } else if (type == 0x21 && len >= 9 && cur) {             /* HID */
+            cur->rdlen = (USHORT)(DATA[i + 7] | (DATA[i + 8] << 8));
+        } else if (type == 5 && len >= 7 && cur && !cur->ep &&
+                   (DATA[i + 2] & 0x80) && (DATA[i + 3] & 3) == 3) {
+            cur->ep = DATA[i + 2] & 15;
+            cur->mps = DATA[i + 4];
         }
-        Sleep(8);
     }
-    if (kind == 1 || kind == 2) {                  /* release keys and buttons */
-        RtlZeroMemory(DATA, 8);
-        InputPush(kind, DATA);
+    if (!Control(0x00, 9, 1, 0, 0, NULL)) return 0;
+
+    for (i = 0; i < n && count < MAXIN; i++) {
+        INPUTDEV d = found[i];
+        if (!d.ep || !d.mps || d.mps > 64) continue;
+        if (d.kind == 1) {                                        /* keyboard */
+            Control(0x21, 0x0B, 0, d.iface, 0, NULL);             /* boot protocol */
+            Control(0x21, 0x0A, 0, d.iface, 0, NULL);             /* report only on change */
+        } else {
+            ULONG rd = d.rdlen > 1024 ? 1024 : d.rdlen;
+            got = 0;
+            if (rd && Control(0x81, 6, 0x2200, d.iface, (USHORT)rd, &got) && got) {
+                HidParseMouse(DATA, got, &d.map);
+                Log("report descriptor, interface %u, %u bytes:\r\n", d.iface, got);
+                HexLog(DATA, got);
+            }
+            if (d.map.x.size && d.map.y.size) {
+                d.kind = 2;
+                Control(0x21, 0x0B, 1, d.iface, 0, NULL);         /* report protocol */
+            } else if (d.kind == 2) {                             /* layout seen in v11 */
+                RtlZeroMemory(&d.map, sizeof(d.map));
+                d.map.btn.size = 8;
+                d.map.x.off = 8;  d.map.x.size = 16;
+                d.map.y.off = 24; d.map.y.size = 16;
+                d.map.wheel.off = 40; d.map.wheel.size = 8;
+            } else {
+                continue;                                         /* not mouse, not keyboard */
+            }
+        }
+        Log("%s: interface=%u ep=%u mps=%u id=%u x=%u/%u y=%u/%u wheel=%u/%u\r\n",
+            d.kind == 1 ? "keyboard" : "mouse", d.iface, d.ep, d.mps, d.map.id,
+            d.map.x.off, d.map.x.size, d.map.y.off, d.map.y.size, d.map.wheel.off, d.map.wheel.size);
+        dev[count++] = d;
     }
+    return count;
 }
 
-static void Matrix(void)
+static LONG Clamp(LONG v, LONG lim) { return v > lim ? lim : v < -lim ? -lim : v; }
+
+static void Deliver(const INPUTDEV *d, const UCHAR *r, ULONG len)
 {
-    ULONG i, n;
-    for (i = 0; i < sizeof(g_cfgs) / sizeof(g_cfgs[0]); i++) {
-        g_cfg = &g_cfgs[i];
-        g_mem = (g_cfg->lowmem && g_memLo) ? g_memLo : g_memHi;
-        g_pa = (g_cfg->lowmem && g_memLo) ? g_paLo : g_paHi;
-        Log("=== %s mode=%02X mem=%08X ===\r\n", g_cfg->name, g_cfg->mode, g_pa);
-        if (!Reset()) { Log("reset failed\r\n"); continue; }
-        for (n = 0; n < 30 && !(Rd(PORTSC) & 1); n++) Sleep(100);
-        if (!(Rd(PORTSC) & 1)) { Log("no device portsc=%08X\r\n", Rd(PORTSC)); continue; }
-        PortReset();
-        if (i == 0) { DumpRegs("host"); DumpUlpi(); }
-        if (i == 2) DumpRegs("linux");
-        g_verbose = TRUE;
-        if (Control(0x80, 6, 0x0100, 8)) {
-            Log(">>> %s WORKS\r\n", g_cfg->name);
-            Session();
-            return;
+    UCHAR out[8] = { 0 };
+    LONG x, y;
+    ULONG i;
+
+    if (d->kind == 1) {
+        if (len < 8) return;
+        for (i = 0; i < 8; i++) out[i] = r[i];
+    } else {
+        if (d->map.id) {
+            if (!len || r[0] != d->map.id) return;
+            r++; len--;
         }
-        Log(">>> %s failed\r\n", g_cfg->name);
+        x = Clamp(HidGet(r, len, d->map.x, TRUE), 32767);
+        y = Clamp(HidGet(r, len, d->map.y, TRUE), 32767);
+        out[0] = (UCHAR)HidGet(r, len, d->map.btn, FALSE);
+        out[1] = (UCHAR)x; out[2] = (UCHAR)(x >> 8);
+        out[3] = (UCHAR)y; out[4] = (UCHAR)(y >> 8);
+        out[5] = (UCHAR)Clamp(HidGet(r, len, d->map.wheel, TRUE), 127);
     }
-    Log("ALL FAILED - send this whole file\r\n");
+    InputPush(d->kind, out);
+}
+
+static void Release(const INPUTDEV *dev, ULONG count)      /* no stuck keys/buttons */
+{
+    static const UCHAR zero[8] = { 0 };
+    ULONG i;
+    for (i = 0; i < count; i++) InputPush(dev[i].kind, zero);
+}
+
+/* poll until unplugged (returns FALSE) or the device must be re-enumerated (TRUE) */
+static BOOLEAN Poll(INPUTDEV *dev, ULONG count)
+{
+    UCHAR r[64] = { 0 };
+    ULONG i, k, len, want;
+
+    while (Rd(PORTSC) & 1) {
+        for (i = 0; i < count; i++) {
+            INPUTDEV *d = &dev[i];
+            int st;
+
+            /* one device: leave the request pending, so the schedule is not torn
+             * down every few ms; two devices have to take turns */
+            want = d->map.len > d->mps ? (d->map.len > 64 ? 64 : d->map.len) : d->mps;
+            MakeTd(0, -1, 1, d->toggle, want, 0x400);
+            st = Run(d->ep, d->mps, 0, count == 1 ? 500 : 10, FALSE);
+            if (st == XFER_OK) {
+                len = want - ((TD(0)->token >> 16) & 0x7FFF);
+                if (len > want) len = 0;
+                for (k = 0; k < len; k++) r[k] = DATA[k];
+                d->toggle = XQH->token >> 31;      /* hardware counted the packets */
+                d->errors = 0;
+                if (d->seen < 3) {                     /* proof that data arrives */
+                    d->seen++;
+                    Log("report len=%u: %02X %02X %02X %02X %02X %02X %02X %02X\r\n", len,
+                        r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+                }
+                Deliver(d, r, len);
+            } else if (st == XFER_NAK) {
+                d->errors = 0;
+            } else {
+                if (!(Rd(PORTSC) & 1)) return FALSE;
+                d->errors++;
+                Log("ep %u error %u token=%08X\r\n", d->ep, d->errors, XQH->token);
+                if (d->errors <= 2) {                  /* 1-2: just try again */
+                    Sleep(20);
+                } else if (d->errors <= 4) {           /* 3-4: CLEAR_FEATURE(ENDPOINT_HALT) */
+                    if (Control(0x02, 1, 0, (USHORT)(0x80 | d->ep), 0, NULL)) d->toggle = 0;
+                    Sleep(20);
+                } else {
+                    return TRUE;                       /* 5: reset port and start over */
+                }
+            }
+        }
+        Sleep(4);
+    }
+    return FALSE;
 }
 
 static void Worker(PVOID ctx)
 {
     PHYSICAL_ADDRESS pa, low, high, none;
+    INPUTDEV dev[MAXIN];
+    ULONG count, fails = 0;
+    BOOLEAN again;
+
     UNREFERENCED_PARAMETER(ctx);
     Mark(L"Stage", 2);
-    Log("thread alive, waiting 40 s\r\n");
-    Sleep(40000);
+    Sleep(40000);                                   /* let Windows finish booting */
     pa.QuadPart = USB_PHYS;
-    low.QuadPart = 0; none.QuadPart = 0;
+    low.QuadPart = 0; none.QuadPart = 0; high.QuadPart = 0xBFFFFFFF;
     g_base = MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
-    high.QuadPart = 0xFFFFF000;
-    g_memHi = MmAllocateContiguousMemorySpecifyCache(0x1000, low, high, none, MmNonCached);
-    high.QuadPart = 0xBFFFFFFF;
-    g_memLo = MmAllocateContiguousMemorySpecifyCache(0x1000, low, high, none, MmNonCached);
-    if (!g_base || !g_memHi || (Rd(CAPLENGTH) & 0xFF) != 0x40) {
-        Log("init failed\r\n");
+    g_mem = MmAllocateContiguousMemorySpecifyCache(0x1000, low, high, none, MmNonCached);
+    if (!g_base || !g_mem || (Rd(CAPLENGTH) & 0xFF) != 0x40) {
+        Log("init failed base=%p mem=%p\r\n", g_base, g_mem);
         PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
         return;
     }
-    RtlZeroMemory(g_memHi, 0x1000);
-    g_paHi = MmGetPhysicalAddress(g_memHi).LowPart;
-    if (g_memLo) {
-        RtlZeroMemory(g_memLo, 0x1000);
-        g_paLo = MmGetPhysicalAddress(g_memLo).LowPart;
-    }
-    g_mem = g_memHi;
-    g_pa = g_paHi;
+    RtlZeroMemory(g_mem, 0x1000);
+    g_pa = MmGetPhysicalAddress(g_mem).LowPart;
+    ExSetTimerResolution(10000, TRUE);              /* 1 ms sleeps: smooth cursor */
     Mark(L"Stage", 3);
-    Log("dma hi=%08X lo=%08X\r\n", g_paHi, g_paLo);
-    DumpRegs("boot");                              /* state left by UEFI */
+    Log("ready, dma=%08X\r\n", g_pa);
+
     for (;;) {
-        g_cfg = &g_cfgs[0];
-        g_mem = g_memHi;
-        g_pa = g_paHi;
-        if (!Reset()) Log("reset failed\r\n");
-        Log("waiting for device portsc=%08X\r\n", Rd(PORTSC));
+        if (!Reset()) { Log("controller reset failed\r\n"); Sleep(2000); continue; }
         while (!(Rd(PORTSC) & 1)) Sleep(500);
-        Matrix();
+        Sleep(300);                                 /* let the plug settle */
+        if (!(Rd(PORTSC) & 1)) continue;
+        PortReset();
+        count = Enumerate(dev);
+        if (!count) {
+            Log("enumeration failed portsc=%08X\r\n", Rd(PORTSC));
+            if (++fails >= 5) {                     /* unsupported device: wait for unplug */
+                Log("giving up until unplugged\r\n");
+                while (Rd(PORTSC) & 1) Sleep(500);
+                fails = 0;
+            }
+            Sleep(1000);
+            continue;
+        }
+        fails = 0;
         Mark(L"Stage", 4);
-        while (Rd(PORTSC) & 1) Sleep(500);         /* wait for unplug */
-        Log("unplugged\r\n");
+        again = Poll(dev, count);
+        Release(dev, count);
+        Log(again ? "recovering: reset port\r\n" : "unplugged\r\n");
     }
 }
 
-NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
+NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
 {
     HANDLE t;
     NTSTATUS s;
     UNREFERENCED_PARAMETER(reg);
     Mark(L"Stage", 1);
-    Log("rivaotg v11 start\r\n");
-    Log("input device status=%08X\r\n", InputInit(drv));
+    Log("rivaotg v13 start\r\n");
+    s = InputInit(drv);
+    if (!NT_SUCCESS(s)) { Log("input device failed %08X\r\n", s); return s; }
     s = PsCreateSystemThread(&t, THREAD_ALL_ACCESS, NULL, NULL, NULL, Worker, NULL);
     if (NT_SUCCESS(s)) ZwClose(t);
-    else InputRemove();
-    return s;
+    return STATUS_SUCCESS;
 }

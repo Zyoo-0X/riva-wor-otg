@@ -138,6 +138,8 @@ static BOOLEAN Reset(void)
     Wr(USBCMD, 2);                                 /* controller reset */
     if (!Wait(USBCMD, 2, 0)) return FALSE;
     Wr(USBMODE, 0x13);                             /* host */
+    Wr(PORTSC, 0x80000000u | PORT_POWER);          /* ULPI PHY, as Linux msm_otg */
+    Sleep(100);
     Wr(0x090, 0);                                  /* AHB settings as Linux msm_otg */
     Wr(0x098, 8);
     Wr(0x148, 0);                                  /* no interrupts: we poll */
@@ -207,6 +209,7 @@ static void Device(void)
 static void Worker(PVOID ctx)
 {
     PHYSICAL_ADDRESS pa, low, high, none;
+    ULONG last = 0;
     UNREFERENCED_PARAMETER(ctx);
     Sleep(40000);
     pa.QuadPart = USB_PHYS;
@@ -223,7 +226,9 @@ static void Worker(PVOID ctx)
     if (!Reset()) { Log("reset failed\r\n"); PsTerminateSystemThread(STATUS_UNSUCCESSFUL); return; }
     Log("controller ready, plug the mouse\r\n");
     for (;;) {
-        if (Rd(PORTSC) & 1) {
+        ULONG p = Rd(PORTSC);
+        if (p != last) { last = p; Log("portsc=%08X mode=%08X\r\n", p, Rd(USBMODE)); }
+        if (p & 1) {
             Device();
             while (Rd(PORTSC) & 1) Sleep(500);     /* wait for unplug */
             Reset();
@@ -238,7 +243,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
     NTSTATUS s;
     UNREFERENCED_PARAMETER(drv);
     UNREFERENCED_PARAMETER(reg);
-    Log("rivaotg v3 start\r\n");
+    Log("rivaotg v4 start\r\n");
     s = PsCreateSystemThread(&t, THREAD_ALL_ACCESS, NULL, NULL, NULL, Worker, NULL);
     if (NT_SUCCESS(s)) ZwClose(t);
     return s;

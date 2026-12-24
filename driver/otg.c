@@ -143,7 +143,7 @@ static BOOLEAN Reset(void)
     Wr(0x090, 0);                                  /* AHB settings as Linux msm_otg */
     Wr(0x098, 8);
     Wr(0x148, 0);                                  /* no interrupts: we poll */
-    HEAD->link = PA(0) | 2;
+    HEAD->link = PA(0x080) | 2;                    /* head -> work queue -> head */
     HEAD->chr = 1u << 15;
     HEAD->next = 1; HEAD->alt = 1; HEAD->token = 0x40;
     Wr(0x158, PA(0));                              /* async list */
@@ -168,7 +168,7 @@ static void Device(void)
     g_addr = 0; g_mps0 = 8;
     Log("port reset: portsc=%08X speed=%u\r\n", v, g_speed);
 
-    if (!Control(0x80, 6, 0x0100, 8)) { Log("descriptor failed token=%08X\r\n", XQH->token); return; }
+    if (!Control(0x80, 6, 0x0100, 8)) { Log("descriptor failed token=%08X td=%08X sts=%08X\r\n", XQH->token, TD(0)->token, Rd(USBSTS)); return; }
     g_mps0 = DATA[7];
     Log("device ok: mps0=%u class=%u\r\n", g_mps0, DATA[4]);
     if (!Control(0x00, 5, 1, 0)) { Log("set address failed\r\n"); return; }
@@ -243,7 +243,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
     NTSTATUS s;
     UNREFERENCED_PARAMETER(drv);
     UNREFERENCED_PARAMETER(reg);
-    Log("rivaotg v4 start\r\n");
+    Log("rivaotg v5 start\r\n");
     s = PsCreateSystemThread(&t, THREAD_ALL_ACCESS, NULL, NULL, NULL, Worker, NULL);
     if (NT_SUCCESS(s)) ZwClose(t);
     return s;

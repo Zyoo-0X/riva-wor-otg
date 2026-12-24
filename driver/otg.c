@@ -66,6 +66,7 @@ typedef struct { volatile ULONG next, alt, token, buf[5]; } QTD;
 static PUCHAR g_mem;               /* one uncached page for DMA */
 static ULONG  g_pa;
 static ULONG  g_speed, g_addr, g_mps0 = 8;
+static ULONG  g_var;               /* 0: two queue heads, 1: one, 2: one + default AHB */
 
 #define HEAD  ((QH *)(g_mem + 0x000))
 #define XQH   ((QH *)(g_mem + 0x080))
@@ -98,6 +99,12 @@ static BOOLEAN Run(ULONG ep, ULONG mps, int last, ULONG ms, BOOLEAN control)
     XQH->cap = (1u << 30) | (g_speed == 2 ? 0 : (1u << 23));  /* built-in TT: hub 0, port 1 */
     XQH->next = PA(0x100);
     XQH->alt = 1;
+    if (g_var) {                                   /* single queue head, its own list head */
+        XQH->link = PA(0x080) | 2;
+        XQH->chr |= 1u << 15;
+    }
+    Wr(0x098, g_var == 2 ? 0 : 8);
+    Wr(0x158, g_var ? PA(0x080) : PA(0));          /* restart the list (schedule is off) */
     KeMemoryBarrier();
     Wr(USBCMD, Rd(USBCMD) | 0x20);                 /* async schedule on */
     for (i = 0; i < ms; i++) {
@@ -174,9 +181,10 @@ static void Device(void)
     g_addr = 0; g_mps0 = 8;
     Log("port reset: portsc=%08X speed=%u\r\n", v, g_speed);
 
-    for (i = 0; i < 3; i++) {                      /* try 3 times */
-        if (Control(0x80, 6, 0x0100, 8)) break;
-        Log("try %u failed\r\n", i + 1);
+    for (i = 0; i < 3; i++) {                      /* try 3 methods */
+        g_var = i;
+        if (Control(0x80, 6, 0x0100, 8)) { Log("method %u works\r\n", i); break; }
+        Log("method %u failed\r\n", i);
         Sleep(100);
     }
     if (i == 3) { Log("descriptor failed token=%08X td=%08X sts=%08X\r\n", XQH->token, TD(0)->token, Rd(USBSTS)); return; }
@@ -254,7 +262,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
     NTSTATUS s;
     UNREFERENCED_PARAMETER(drv);
     UNREFERENCED_PARAMETER(reg);
-    Log("rivaotg v7 start\r\n");
+    Log("rivaotg v8 start\r\n");
     s = PsCreateSystemThread(&t, THREAD_ALL_ACCESS, NULL, NULL, NULL, Worker, NULL);
     if (NT_SUCCESS(s)) ZwClose(t);
     return s;
